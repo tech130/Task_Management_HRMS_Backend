@@ -2,6 +2,12 @@
 from django.db import models
 from django.contrib.auth.hashers import make_password, check_password
 import secrets
+import re
+
+
+def is_team_lead_role(role):
+    normalized = re.sub(r"[\s_-]+", "", str(role or "")).casefold()
+    return normalized in {"tl", "tl1", "tl2", "teamlead", "teamlead1", "teamlead2"}
 
 
 class Department(models.Model):

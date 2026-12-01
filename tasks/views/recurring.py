@@ -5,7 +5,7 @@ from django.db.models import Max, Q
 from django.utils import timezone
 from tasks.models import Task, RecurringTaskDefinition
 from ..serializers import TaskListSerializer, RecurringTaskDefinitionSerializer, RecurringTaskDefinitionCreateSerializer
-from .utils import _is_admin, _current_employee, _is_tl, _can_manage_tasks, task_list_queryset
+from .utils import _is_admin, _current_employee, _is_tl, _can_manage_tasks, task_list_queryset, _prepare_cross_department_approval
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -64,6 +64,12 @@ def generate_recurring_tasks(as_of_date=None):
                         assigned_by_employee=d.assigned_by_employee,
                         created_by_admin=d.assigned_by_admin,
                         created_by_employee=d.assigned_by_employee,
+                        source_department=d.source_department,
+                        cross_department_approval=d.cross_department_approval,
+                        approval_tl=d.approval_tl,
+                        cross_department_approved_by=d.cross_department_approved_by,
+                        cross_department_decided_at=d.cross_department_decided_at,
+                        cross_department_decision_note=d.cross_department_decision_note,
                         task_status=Task.Status.NOT_STARTED,
                     ),
                 )
@@ -194,20 +200,55 @@ def create_recurring_task(request):
     serializer = RecurringTaskDefinitionCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
-    if _is_tl(request):
+    workspace_scope = str(request.data.get("workspace_scope") or "mine").strip().lower()
+    selected_department = str(request.data.get("department") or serializer.validated_data.get("department") or "").strip()
+    source_department = employee.department if (_is_tl(request) and workspace_scope == "all_departments") else selected_department
+    if _is_tl(request) and workspace_scope == "all_departments":
+        assignee = serializer.validated_data.get("assigned_to")
+        if assignee is None or not assignee.is_active:
+            return Response({"detail": "Select an active employee in the selected department."}, status=status.HTTP_400_BAD_REQUEST)
+        if selected_department and assignee.department.strip().casefold() != selected_department.strip().casefold():
+            return Response({"detail": "The employee must belong to the selected department."}, status=status.HTTP_400_BAD_REQUEST)
+    elif _is_tl(request):
         assignee = serializer.validated_data.get("assigned_to")
         if assignee is not None and (not assignee.is_active or assignee.belong_to_tl_id != employee.id):
             return Response({"detail": "You can assign tasks only to your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
 
+    assignee = serializer.validated_data.get("assigned_to")
+    approval_tl = None
+    if _is_tl(request) and assignee and source_department and source_department.casefold() != (assignee.department or "").strip().casefold():
+        from ..models import RecurringTaskDefinition as DefinitionModel
+        approval_probe = DefinitionModel()
+        approval_tl = _prepare_cross_department_approval(approval_probe, source_department, assignee)
+        if approval_tl is None:
+            return Response({"detail": f"No active Team Lead is configured for {assignee.department or 'the employee department'}."}, status=status.HTTP_400_BAD_REQUEST)
+
     if _is_admin(request):
         definition = serializer.save(assigned_by_admin=request.user.instance)
     else:
-        definition = serializer.save(assigned_by_employee=employee)
+        definition = serializer.save(
+            assigned_by_employee=employee,
+            department=assignee.department if assignee else serializer.validated_data.get("department", ""),
+            source_department=source_department,
+            cross_department_approval="pending" if approval_tl else "not_required",
+            approval_tl=approval_tl,
+        )
     generate_recurring_tasks()
 
     assignee = definition.assigned_to or definition.assigned_to_admin
-    if assignee:
-        next_task = definition.generated_tasks.order_by("generated_for_date", "id").first()
+    next_task = definition.generated_tasks.order_by("generated_for_date", "id").first()
+    if approval_tl:
+        from ..models import Notification
+        from ..notification_utils import send_notification
+        send_notification(
+            recipient=approval_tl,
+            title="Cross-Department Recurring Task Approval Required",
+            message=f"{request.user.instance.name} requested recurring work for {assignee.name}: '{definition.task_name}'. Please approve or reject it.",
+            event_type=Notification.EventType.REQUEST_CREATED,
+            action_url=f"/employee/team_tasks?tab=requests&mode=recurring&task={next_task.pk}" if next_task else "/employee/team_tasks?tab=requests&mode=recurring",
+            sender_name=request.user.instance.name,
+        )
+    elif assignee:
         if next_task:
             sender = request.user.instance.name if hasattr(request.user, "instance") and request.user.instance else "Management"
             from ..models import Notification
@@ -281,6 +322,13 @@ def get_my_tasks(request):
     tasks = task_list_queryset().filter(assigned_to=employee).order_by(
         F("due_date").asc(nulls_last=True), F("due_time").asc(nulls_last=True), "id"
     )
+    if notification_task_id.isdigit():
+        tasks = tasks.filter(
+            Q(cross_department_approval=Task.CrossDepartmentApproval.NOT_REQUIRED)
+            | Q(pk=int(notification_task_id), cross_department_approval=Task.CrossDepartmentApproval.APPROVED)
+        )
+    else:
+        tasks = tasks.filter(cross_department_approval=Task.CrossDepartmentApproval.NOT_REQUIRED)
     if mode == "normal":
         tasks = tasks.filter(recurring_source__isnull=True)
     elif mode == "recurring":
@@ -311,7 +359,10 @@ def get_tl_tasks(request):
     generate_recurring_tasks()
     employee = _current_employee(request)
     report_ids = employee.team_members.filter(is_active=True).values_list("id", flat=True)
-    tasks = task_list_queryset().filter(assigned_to_id__in=report_ids).order_by("-assigned_date", "-id")
+    tasks = task_list_queryset().filter(
+        assigned_to_id__in=report_ids,
+        cross_department_approval=Task.CrossDepartmentApproval.NOT_REQUIRED,
+    ).order_by("-assigned_date", "-id")
     return Response(TaskListSerializer(tasks, many=True).data)
 
 @api_view(["GET"])

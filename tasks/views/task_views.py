@@ -7,7 +7,7 @@ from rest_framework.decorators import api_view, permission_classes, parser_class
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from accounts.models import Employee, Admin
+from accounts.models import Employee, Admin, is_team_lead_role
 from ..models import Task, TaskMaster, TaskAttachment, Notification, TaskProject
 from ..serializers import (
     TaskListSerializer, TaskCreateSerializer, TaskAssignSerializer,
@@ -20,7 +20,8 @@ from django.db import transaction
 import math
 from .utils import (
     _is_admin, _current_employee, _is_tl, _can_manage_tasks,
-    _owns_task_for_management, task_list_queryset, _current_task_actor
+    _owns_task_for_management, task_list_queryset, _current_task_actor,
+    _prepare_cross_department_approval,
 )
 
 
@@ -246,7 +247,7 @@ def get_department_projects(request):
         project_mode = str(request.data.get("mode") or "normal").strip().lower()
         if not dept or not project_name:
             return Response({"detail": "Department and project name are required."}, status=status.HTTP_400_BAD_REQUEST)
-        if employee and dept.casefold() != (employee.department or "").strip().casefold():
+        if employee and not _is_tl(request) and dept.casefold() != (employee.department or "").strip().casefold():
             return Response({"detail": "You can only create projects in your own department."}, status=status.HTTP_403_FORBIDDEN)
         if project_mode not in (TaskProject.Mode.NORMAL, TaskProject.Mode.RECURRING):
             return Response({"detail": "Mode must be normal or recurring."}, status=status.HTTP_400_BAD_REQUEST)
@@ -352,6 +353,9 @@ def get_department_projects(request):
         tasks_qs = tasks_qs.filter(
             Q(assigned_to__belong_to_tl=current_tl, assigned_to__is_active=True)
         )
+    elif scope == "all_departments":
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
     elif not _is_admin(request):
         employee = _current_employee(request)
         if employee is None:
@@ -471,12 +475,15 @@ def get_project_tasks(request):
         if employee is None:
             return Response([], status=status.HTTP_200_OK)
         if scope == "team":
-            from .utils import _is_tl
             if not _is_tl(request):
                 return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
             qs = qs.filter(
                 Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
-            )
+            , cross_department_approval=Task.CrossDepartmentApproval.NOT_REQUIRED)
+        elif scope == "all_departments":
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            qs = qs.filter(department__iexact=department)
         else:
             if _is_tl(request):
                 # The personal Tasks workspace contains the TL's own workload.
@@ -492,6 +499,7 @@ def get_project_tasks(request):
                 if notification_task_id.isdigit():
                     personal_tasks |= Q(pk=int(notification_task_id), assigned_by_employee=employee)
                 qs = qs.filter(personal_tasks)
+            qs = qs.filter(cross_department_approval=Task.CrossDepartmentApproval.NOT_REQUIRED)
         qs = qs.order_by(
             F("due_date").asc(nulls_last=True), F("due_time").asc(nulls_last=True), "id"
         )
@@ -500,7 +508,7 @@ def get_project_tasks(request):
     # Employee personal workspaces follow task ownership across departments;
     # filtering by the employee's current department can hide a task that was
     # correctly assigned to them (for example after a department change).
-    if department and scope != "team" and _is_admin(request):
+    if department and scope not in ("team", "all_departments") and _is_admin(request):
         qs = qs.filter(department=department)
     if project_name:
         if project_name == "General Tasks":
@@ -568,13 +576,15 @@ def quick_create_task(request):
     assigned_to_admin_id = request.data.get("assigned_to_admin")
     current_employee = _current_employee(request)
     workspace_scope = str(request.data.get("workspace_scope") or "mine").strip().lower()
+    selected_department = department
+    source_department = current_employee.department if (_is_tl(request) and workspace_scope == "all_departments") else department
     # Tasks created from an employee's personal workspace must belong to that
     # employee, regardless of any client-supplied assignee. Team Leads can
     # still delegate when creating from their explicit team workspace.
-    if current_employee and (not _is_tl(request) or workspace_scope != "team"):
+    if current_employee and (not _is_tl(request) or workspace_scope not in ("team", "all_departments")):
         assigned_to_id = current_employee.id
         assigned_to_admin_id = None
-    elif current_employee and _is_tl(request) and not assigned_to_id and not assigned_to_admin_id:
+    elif current_employee and _is_tl(request) and workspace_scope == "team" and not assigned_to_id and not assigned_to_admin_id:
         # A TL creating in the team workspace can delegate to a selected
         # direct report; with no selection, keep the task assigned to them.
         assigned_to_id = current_employee.id
@@ -610,7 +620,16 @@ def quick_create_task(request):
     elif assigned_to_id:
         emp = Employee.objects.filter(pk=assigned_to_id).first()
 
-    if _is_tl(request):
+    if _is_tl(request) and workspace_scope == "all_departments":
+        if assigned_to_admin_id:
+            return Response({"detail": "Team Leads can only assign tasks to employees."}, status=status.HTTP_400_BAD_REQUEST)
+        emp = Employee.objects.filter(pk=assigned_to_id, is_active=True).first() if assigned_to_id else None
+        if emp is None:
+            return Response({"detail": "Select an active employee in the selected department."}, status=status.HTTP_400_BAD_REQUEST)
+        if selected_department and emp.department.strip().casefold() != selected_department.strip().casefold():
+            return Response({"detail": "The employee must belong to the selected department."}, status=status.HTTP_400_BAD_REQUEST)
+        target_admin = None
+    elif _is_tl(request):
         current_tl = current_employee
         if assigned_to_admin_id:
             return Response({"detail": "Team Leads can only assign tasks to their direct reports."}, status=status.HTTP_400_BAD_REQUEST)
@@ -624,14 +643,24 @@ def quick_create_task(request):
                 return Response({"detail": "You can assign tasks to yourself or your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
         target_admin = None
 
-    if emp and not department:
+    if emp:
         department = emp.department
+    approval_tl = None
+    if _is_tl(request) and emp and source_department and source_department.strip().casefold() != (emp.department or "").strip().casefold():
+        from ..models import Task as TaskModel
+        approval_probe = TaskModel()
+        approval_tl = _prepare_cross_department_approval(approval_probe, source_department, emp)
+        if approval_tl is None:
+            return Response({"detail": f"No active Team Lead is configured for {emp.department or 'the employee department'}."}, status=status.HTTP_400_BAD_REQUEST)
 
     # Reporter resolution (can pass reporter_type + reporter_id, or "reporter": "admin_1" / "tl_3")
     reporter_type = request.data.get("reporter_type")
     reporter_id = request.data.get("reporter_id")
     reporter_raw = request.data.get("reporter")
-    reporter_was_provided = any(key in request.data for key in ("reporter", "reporter_type", "reporter_id"))
+    reporter_was_provided = bool(str(reporter_raw or "").strip()) or bool(reporter_type and reporter_id)
+    if _is_tl(request) and workspace_scope == "all_departments":
+        reporter_type = "tl"
+        reporter_id = current_employee.id
     if reporter_raw and not reporter_type:
         raw_str = str(reporter_raw)
         if raw_str.startswith("admin_"):
@@ -673,7 +702,7 @@ def quick_create_task(request):
         project_name=project_name,
         department=department,
         priority=priority,
-        task_status=status_val,
+        task_status=Task.Status.NOT_STARTED if approval_tl else status_val,
         assigned_to=emp,
         assigned_to_admin=target_admin,
         assigned_by_admin=assigned_by_admin,
@@ -685,6 +714,9 @@ def quick_create_task(request):
         due_date=due_date,
         due_time=due_time,
         allotted_time=allotted_time,
+        source_department=source_department,
+        cross_department_approval="pending" if approval_tl else "not_required",
+        approval_tl=approval_tl,
     )
 
     log_activity(
@@ -694,15 +726,15 @@ def quick_create_task(request):
         to_status=task.task_status,
         details={"assigned_to": task.assignee_name, "priority": task.priority},
     )
-    assignee = task.assigned_to or task.assigned_to_admin
+    assignee = approval_tl or task.assigned_to or task.assigned_to_admin
     if assignee:
         sender = getattr(request.user.instance, "name", "Management")
         send_notification(
             recipient=assignee,
-            title="New Task Assigned",
-            message=f"{sender} assigned you a new task: '{task.task_name}' (Priority: {task.priority.capitalize()}).",
-            event_type=Notification.EventType.TASK_ASSIGNED,
-            action_url=task_notification_url(task, assignee),
+            title="Cross-Department Task Approval Required" if approval_tl else "New Task Assigned",
+            message=(f"{sender} requested cross-department work for {task.assigned_to.name}: '{task.task_name}'. Please approve or reject it." if approval_tl else f"{sender} assigned you a new task: '{task.task_name}' (Priority: {task.priority.capitalize()})."),
+            event_type=Notification.EventType.REQUEST_CREATED if approval_tl else Notification.EventType.TASK_ASSIGNED,
+            action_url=f"/employee/team_tasks?tab=requests&task={task.pk}" if approval_tl else task_notification_url(task, assignee),
             sender_name=sender,
         )
 
@@ -717,13 +749,17 @@ def get_all_employees(request):
     department = request.query_params.get("department")
     scope = request.query_params.get("scope", "").strip().lower()
     if scope == "team":
-        from .utils import _is_tl, _current_employee
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
         employees = employees.filter(belong_to_tl=_current_employee(request), is_active=True)
+    elif scope == "all_departments":
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+        # Include every active member of the selected department, including TLs.
+        employees = employees.filter(is_active=True)
     if department:
-        employees = employees.filter(department=department)
-    data = [{"id": e.id, "name": e.name, "department": e.department} for e in employees]
+        employees = employees.filter(department__iexact=department.strip())
+    data = [{"id": e.id, "name": e.name, "department": e.department} for e in employees.order_by("name", "id")]
     return Response(data)
 
 
@@ -753,11 +789,15 @@ def get_all_reporters(request):
     department = request.query_params.get("department", "").strip()
     team_leads = Employee.objects.filter(
         is_active=True,
-        role__iregex=r"^(tl|team lead)$",
+        role__iregex=r"^(tl([ -]?[12])?|team lead([ -]?[12])?)$",
     )
     if department:
         team_leads = team_leads.filter(department__iexact=department)
-    team_leads = team_leads.order_by("name")
+    team_leads = list(team_leads.order_by("name"))
+    if request.query_params.get("scope", "").strip().lower() == "all_departments" and _is_tl(request):
+        current_tl = _current_employee(request)
+        if current_tl and current_tl.is_active and all(tl.id != current_tl.id for tl in team_leads):
+            team_leads.insert(0, current_tl)
 
     reporters = []
     for a in admins:
@@ -1188,7 +1228,7 @@ def task_comments_view(request, pk):
             team_context = bool(
                 recipient
                 and isinstance(recipient, Employee)
-                and (recipient.role or "").strip().lower() in {"tl", "team lead"}
+                and is_team_lead_role(recipient.role)
                 and (
                     (task.assigned_to_id and task.assigned_to.belong_to_tl_id == recipient.id)
                     or (task.assigned_to_id is None and task.created_by_employee_id == recipient.id)

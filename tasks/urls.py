@@ -29,6 +29,10 @@ urlpatterns = [
 
     path("my_tasks/", views.get_my_tasks, name="employee-my-tasks"),
     path("tl_tasks/", views.get_tl_tasks, name="tl-tasks"),
+    path("cross_department/requests/", views.cross_department_requests, name="cross-department-requests"),
+    path("cross_department/employee/", views.employee_cross_department_tasks, name="cross-department-employee-tasks"),
+    path("cross_department/<int:pk>/decision/", views.decide_cross_department_request, name="cross-department-decision"),
+    path("cross_department/recurring/<int:pk>/decision/", views.decide_cross_department_recurring_request, name="cross-department-recurring-decision"),
 
     # ── Timer flow ────────────────────────────────────────────────────────
     path("my_active_session/", views.get_active_session, name="task-active-session"),

@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 
 from .serializers import LoginSerializer, AdminCredentialSerializer, AdminWriteSerializer,  AdminSerializer, EmployeeSerializer, EmployeeCredentialSerializer, EmployeeWriteSerializer
-from .models import AuthToken, Employee, Admin
+from .models import AuthToken, Employee, Admin, is_team_lead_role
 from django.shortcuts import get_object_or_404
 from django.db.models.deletion import ProtectedError
 
@@ -88,7 +88,7 @@ def me_view(request):
     else:
         data = EmployeeSerializer(principal.instance).data
         data["auth_role"] = "employee"
-        data["is_tl"] = principal.instance.role.strip().lower() in {"tl", "team lead"}
+        data["is_tl"] = is_team_lead_role(principal.instance.role)
     return Response(data)
 
 
@@ -229,7 +229,7 @@ def bulk_create_employees(request):
         admin_lookup[adm.email.lower()] = adm
 
     tl_lookup = {}
-    for tl in Employee.objects.filter(is_active=True, role__iregex=r"^(tl|team lead)$"):
+    for tl in Employee.objects.filter(is_active=True, role__iregex=r"^(tl([ -]?[12])?|team lead([ -]?[12])?)$"):
         tl_lookup[str(tl.id)] = tl
         tl_lookup[tl.name.lower()] = tl
         tl_lookup[tl.email.lower()] = tl
@@ -304,13 +304,13 @@ def bulk_create_employees(request):
                 target_tl = tl_lookup.get(raw_str)
             if not target_tl and raw_str in admin_lookup:
                 target_admin = admin_lookup[raw_str]
-            elif not target_tl and raw_str in tl_lookup and role.strip().lower() not in {"tl", "team lead"}:
+            elif not target_tl and raw_str in tl_lookup and not is_team_lead_role(role):
                 target_tl = tl_lookup[raw_str]
 
-        if role.strip().lower() in {"tl", "team lead"} and target_tl:
+        if is_team_lead_role(role) and target_tl:
             errors.append({"row": index, "employee_id": emp_id, "email": email, "error": "Team Leads must report directly to an Admin."})
             continue
-        if role.strip().lower() not in {"tl", "team lead"} and raw_rep and not target_admin and not target_tl:
+        if not is_team_lead_role(role) and raw_rep and not target_admin and not target_tl:
             errors.append({"row": index, "employee_id": emp_id, "email": email, "error": f"Reporting manager '{raw_rep}' was not found."})
             continue
 

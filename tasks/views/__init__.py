@@ -41,4 +41,9 @@ from .notification_views import (
     get_notifications, get_unread_notification_count, mark_notification_read, mark_all_notifications_read
 )
 
+from .cross_department_views import (
+    cross_department_requests, employee_cross_department_tasks,
+    decide_cross_department_request, decide_cross_department_recurring_request,
+)
+
 from .utils import (health_check)

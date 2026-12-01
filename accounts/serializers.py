@@ -1,7 +1,7 @@
 # accounts/serializers.py
 
 from rest_framework import serializers
-from .models import Admin, Employee
+from .models import Admin, Employee, is_team_lead_role
 
 
 class LoginSerializer(serializers.Serializer):
@@ -121,7 +121,7 @@ class EmployeeWriteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"password": "Password is required when creating a new team member."})
 
         role = attrs.get("role", getattr(self.instance, "role", ""))
-        role_is_tl = role.strip().lower() in {"tl", "team lead"}
+        role_is_tl = is_team_lead_role(role)
         reporting_tl = attrs.get("belong_to_tl", getattr(self.instance, "belong_to_tl", None))
         reporting_admin = attrs.get("belong_to_admin", getattr(self.instance, "belong_to_admin", None))
 
@@ -132,7 +132,7 @@ class EmployeeWriteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"belong_to_tl": "A Team Lead cannot report to another Team Lead."})
             if self.instance and reporting_tl.pk == self.instance.pk:
                 raise serializers.ValidationError({"belong_to_tl": "A team member cannot report to themselves."})
-            if reporting_tl.role.strip().lower() not in {"tl", "team lead"}:
+            if not is_team_lead_role(reporting_tl.role):
                 raise serializers.ValidationError({"belong_to_tl": "Select an employee with the TL role."})
             attrs["belong_to_admin"] = None
         elif reporting_admin:

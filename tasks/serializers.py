@@ -3,6 +3,7 @@
 from rest_framework import serializers
 from django.db.models import Q
 from .models import Task, TimerSession, TaskMaster, RecurringTaskDefinition, TaskAttachment, CorrectionRequest, Notification
+from accounts.models import is_team_lead_role
 from django.core.validators import URLValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
@@ -70,6 +71,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     has_active_session = serializers.SerializerMethodField()
     is_recurring = serializers.SerializerMethodField()
     approved_by_name = serializers.SerializerMethodField()
+    approval_tl_name = serializers.SerializerMethodField()
     attachments = TaskAttachmentSerializer(many=True, read_only=True)
 
     class Meta:
@@ -84,7 +86,10 @@ class TaskListSerializer(serializers.ModelSerializer):
             "task_sheet_link", "employee_remarks", "submitted_date",
             "quality_of_task", "rating", "admin_remarks", "reviewed_date", "approved_by_name",
             "rework_count", "has_active_session", "created_by_role", "attachments", "cancel_reason",
-            "is_recurring", "recurring_source", "task_creation_attachments"
+            "is_recurring", "recurring_source", "task_creation_attachments",
+            "source_department", "cross_department_approval", "approval_tl",
+            "cross_department_approved_by", "cross_department_decided_at",
+            "cross_department_decision_note", "approval_tl_name"
         ]
 
     def get_reporter_key(self, obj):
@@ -94,6 +99,10 @@ class TaskListSerializer(serializers.ModelSerializer):
             return f"admin_{admin_id}"
         if employee_id:
             return f"tl_{employee_id}"
+        if obj.created_by_admin_id:
+            return f"admin_{obj.created_by_admin_id}"
+        if obj.created_by_employee_id:
+            return f"tl_{obj.created_by_employee_id}"
         return None
 
     def get_is_recurring(self, obj):
@@ -102,6 +111,9 @@ class TaskListSerializer(serializers.ModelSerializer):
     def get_approved_by_name(self, obj):
         reviewer = obj.reviewed_by_admin or obj.reviewed_by_employee
         return reviewer.name if reviewer else None
+
+    def get_approval_tl_name(self, obj):
+        return obj.approval_tl.name if obj.approval_tl_id else None
 
     def get_assigned_to_name(self, obj):
         return obj.assignee_name
@@ -505,13 +517,19 @@ class NotificationSerializer(serializers.ModelSerializer):
                 tab = "review"
             elif obj.recipient_employee_id and (obj.event_type == Notification.EventType.TASK_SUBMITTED):
                 employee = obj.recipient_employee
-                is_tl = (employee.role or "").strip().lower() in {"tl", "team lead"}
+                is_tl = is_team_lead_role(employee.role)
                 is_reporter = task.assigned_by_employee_id == employee.id or task.created_by_employee_id == employee.id
                 tab = "review" if is_tl and is_reporter else "submitted"
             else:
                 tab = "submitted"
         else:
             tab = "list"
+
+        if task.cross_department_approval == Task.CrossDepartmentApproval.PENDING and obj.recipient_employee_id == task.approval_tl_id:
+            mode = "recurring" if task.recurring_source_id else "normal"
+            return f"/employee/team_tasks?mode={mode}&tab=requests&task={task.pk}"
+        if task.cross_department_approval == Task.CrossDepartmentApproval.APPROVED and obj.recipient_employee_id == task.assigned_to_id:
+            return "/employee/normal_tasks?tab=external"
 
         task_query = f"tab={tab}&task={task.pk}"
         if obj.recipient_admin_id:

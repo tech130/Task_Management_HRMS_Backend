@@ -1,4 +1,4 @@
-# tasks/models.py
+    # tasks/models.py
 
 # library listed
 from django.db import models
@@ -33,6 +33,11 @@ def get_department_prefix(department_name: str) -> str:
 
 
 class Task(models.Model):
+    class CrossDepartmentApproval(models.TextChoices):
+        NOT_REQUIRED = "not_required", "Not Required"
+        PENDING = "pending", "Pending TL Approval"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
     class Priority(models.TextChoices):
         LOW = "low", "Low"
         MEDIUM = "medium", "Medium"
@@ -63,6 +68,21 @@ class Task(models.Model):
     sub_task_id = models.CharField(max_length=30, blank=True, null=True, db_index=True)
     
     department = models.CharField(max_length=100, blank=True)
+    source_department = models.CharField(max_length=100, blank=True, default="")
+    cross_department_approval = models.CharField(
+        max_length=20, choices=CrossDepartmentApproval.choices,
+        default=CrossDepartmentApproval.NOT_REQUIRED, db_index=True,
+    )
+    approval_tl = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cross_department_task_approvals",
+    )
+    cross_department_approved_by = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cross_department_tasks_approved",
+    )
+    cross_department_decided_at = models.DateTimeField(null=True, blank=True)
+    cross_department_decision_note = models.TextField(blank=True, default="")
 
     # ── Admin fields (set when creating/editing the task) ─────────────────
     project_name = models.CharField(max_length=255, blank=True)   # ← NEW
@@ -279,6 +299,10 @@ class Task(models.Model):
             return self.assigned_by_admin.name
         if self.assigned_by_employee_id:
             return self.assigned_by_employee.name
+        if self.created_by_admin_id:
+            return self.created_by_admin.name
+        if self.created_by_employee_id:
+            return self.created_by_employee.name
         return None
 
     @property
@@ -487,6 +511,21 @@ class RecurringTaskDefinition(models.Model):
 
     project_name = models.CharField(max_length=255, blank=True)   # NEW
     department = models.CharField(max_length=100, blank=True)
+    source_department = models.CharField(max_length=100, blank=True, default="")
+    cross_department_approval = models.CharField(
+        max_length=20, choices=Task.CrossDepartmentApproval.choices,
+        default=Task.CrossDepartmentApproval.NOT_REQUIRED, db_index=True,
+    )
+    approval_tl = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cross_department_recurring_approvals",
+    )
+    cross_department_approved_by = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cross_department_recurring_approved",
+    )
+    cross_department_decided_at = models.DateTimeField(null=True, blank=True)
+    cross_department_decision_note = models.TextField(blank=True, default="")
     task_name = models.CharField(max_length=255)
     task_details = models.TextField(blank=True)
     

@@ -91,6 +91,8 @@ def start_task(request, pk):
         return Response({"detail": "Only employees or admins can start a timer."}, status=status.HTTP_403_FORBIDDEN)
 
     task = get_object_or_404(Task, pk=pk)
+    if task.cross_department_approval != Task.CrossDepartmentApproval.NOT_REQUIRED and task.cross_department_approval != Task.CrossDepartmentApproval.APPROVED:
+        return Response({"detail": "This cross-department task is not approved by your Team Lead yet."}, status=status.HTTP_403_FORBIDDEN)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -125,6 +127,8 @@ def pause_task(request, pk):
         return Response({"detail": "Only employees or admins can pause a timer."}, status=status.HTTP_403_FORBIDDEN)
 
     task = get_object_or_404(Task, pk=pk)
+    if task.cross_department_approval not in (Task.CrossDepartmentApproval.NOT_REQUIRED, Task.CrossDepartmentApproval.APPROVED):
+        return Response({"detail": "This cross-department task is not approved by your Team Lead yet."}, status=status.HTTP_403_FORBIDDEN)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -202,6 +206,8 @@ def resume_task(request, pk):
         return Response({"detail": "Only employees or admins can resume a timer."}, status=status.HTTP_403_FORBIDDEN)
 
     task = get_object_or_404(Task, pk=pk)
+    if task.cross_department_approval not in (Task.CrossDepartmentApproval.NOT_REQUIRED, Task.CrossDepartmentApproval.APPROVED):
+        return Response({"detail": "This cross-department task is not approved by your Team Lead yet."}, status=status.HTTP_403_FORBIDDEN)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -256,6 +262,8 @@ def submit_task(request, pk):
         return Response({"detail": "Only employees or admins can submit a task."}, status=status.HTTP_403_FORBIDDEN)
 
     task = get_object_or_404(Task, pk=pk)
+    if task.cross_department_approval not in (Task.CrossDepartmentApproval.NOT_REQUIRED, Task.CrossDepartmentApproval.APPROVED):
+        return Response({"detail": "This cross-department task is not approved by your Team Lead yet."}, status=status.HTTP_403_FORBIDDEN)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
 

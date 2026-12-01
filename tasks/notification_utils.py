@@ -1,7 +1,7 @@
 # tasks/notification_utils.py
 
 from tasks.models import Notification
-from accounts.models import Employee, Admin
+from accounts.models import Employee, Admin, is_team_lead_role
 
 
 def task_notification_url(task, recipient, tab="list", team_context=False):
@@ -9,7 +9,7 @@ def task_notification_url(task, recipient, tab="list", team_context=False):
     if isinstance(recipient, Admin):
         return f"/admin/task_workspace?tab={tab}&task={task.pk}"
     if isinstance(recipient, Employee):
-        is_tl = (recipient.role or "").strip().lower() in {"tl", "team lead"}
+        is_tl = is_team_lead_role(recipient.role)
         is_reporter = task.assigned_by_employee_id == recipient.id or task.created_by_employee_id == recipient.id
         is_team_task = bool(
             team_context
